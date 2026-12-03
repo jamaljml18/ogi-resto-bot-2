@@ -1,0 +1,22 @@
+{
+  "name": "ogi-resto-whatsapp-group-bot",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node worker.mjs",
+    "groups": "node worker.mjs --list-groups",
+    "code": "node worker.mjs --list-groups --pairing-code",
+    "pair": "node worker.mjs --list-groups --reset-session",
+    "check": "node worker.mjs --check",
+    "test": "node --test tests/*.test.mjs"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "dependencies": {
+    "@whiskeysockets/baileys": "7.0.0-rc14",
+    "pino": "^9.6.0",
+    "qrcode-terminal": "0.12.0"
+  }
+}
