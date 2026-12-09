@@ -1,116 +1,157 @@
-# Ogi Resto WhatsApp Group Bot
+# Ogi Resto WhatsApp Payment Bot (v6 — Baileys Private Chat)
 
-Worker independen berbasis **Node.js 22+ & Baileys** yang berdiri di folder terpisah (`whatsapp-bot/`, sejajar dengan `backend/` dan `frontend/`). Bot ini memantau foto bukti transfer dengan caption `/bayar` pada grup WhatsApp yang diizinkan, lalu mencatatnya langsung ke **Supabase PostgreSQL** melalui RPC `record_payment_and_settle_waiting`.
+Worker independen berbasis **Node.js 22+ & Baileys v7** (`@whiskeysockets/baileys`) untuk menerima konfirmasi bukti transfer pelanggan melalui **chat pribadi WhatsApp** ke nomor **`+62 851-8170-0991`** (juga tetap mendukung mode grup lama bila diperlukan). Bot membaca foto bukti transfer dengan caption format 4 baris `/bayar`, menyimpannya secara aman di antrean terenkripsi lokal, lalu mencatat & melunasi pesanan Cash/Transfer secara atomik ke **Supabase PostgreSQL**.
 
-> Bot menggunakan fitur **Perangkat Tertaut** WhatsApp (*linked device*), bukan API resmi Meta Cloud API. Untuk gambaran integrasi menyeluruh dengan Frontend dan Backend Rust, lihat **[../backend/docs/ARCHITECTURE.md](../backend/docs/ARCHITECTURE.md)**.
+> Bot menggunakan mekanisme **Perangkat Tertaut** WhatsApp (*linked device*) dengan default **Kode Pairing 8 Digit (tanpa QR)** dan pengambilan versi protokol WhatsApp Web otomatis. Bot ini **tidak** menggunakan Meta Cloud API berbayar dan berjalan senyap (*silent listener*) tanpa membalas chat pelanggan.
 
-## Alur Kerja
+---
+
+## 1. Arsitektur & Alur Pemrosesan
 
 ```text
-Grup WhatsApp (foto + caption /bayar)
-  -> caption.mjs (validasi 4 baris & normalisasi PT BMT)
-  -> store.mjs (antrean lokal terenkripsi AES-256-GCM di .state/)
-  -> supabase.mjs (POST /rest/v1/rpc/record_payment_and_settle_waiting)
-  -> PostgreSQL: insert history_payments + pindahkan waiting_payments cocok ke orders
+Pelanggan mengirim foto bukti transfer + caption 4 baris (/bayar)
+        |
+   Chat Pribadi ke +62 851-8170-0991 (@s.whatsapp.net / Baileys v7 @lid)
+        |
+   worker.mjs (Baileys socket + auto-fetch latest WA Web version)
+        |
+   payments.mjs + caption.mjs
+     - Abaikan pesan dari bot sendiri (fromMe), pesan grup (@g.us), teks tanpa foto,
+       foto view-once, dan caption tidak tepat 4 baris
+     - Validasi 4 baris & normalisasi alias perusahaan -> PT BMT (case-insensitive)
+        |
+   store.mjs (antrean tahan restart terenkripsi AES-256-GCM di .state/runtime.enc)
+        |
+   supabase.mjs (POST /rest/v1/rpc/record_payment_and_settle_waiting)
+        |
+   PostgreSQL (1 transaksi atomik):
+     1. Insert ke history_payments (deduplikasi via whatsapp_message_id)
+     2. Cari waiting_payments yang cocok (nama + perusahaan + divisi, created_at <= waktu pesan)
+        - Tepat 1 cocok  -> pindahkan waiting_payments -> orders (status: paid), tautkan customer_id
+        - > 1 cocok      -> tandai ambiguous_match / needs_admin_review (tidak melunasi otomatis)
+        - 0 cocok        -> tetap tercatat di history_payments (misal transfer kasbon / manual)
 ```
 
-- **Mandiri dari Backend Rust**: Bot tidak memanggil HTTP API backend maupun URL frontend/tunnel; cukup membutuhkan akses HTTPS keluar ke Supabase.
-- **Foto tidak diunduh**: Aplikasi hanya membaca metadata pesan & teks caption; bukti gambar tetap berada di grup WhatsApp.
-- **Bukan validasi mutasi bank**: Tetap cocokkan transfer dengan mutasi rekening BCA. Pelunasan **Kasbon Bulanan** tetap dikonfirmasi manual oleh admin di portal web.
+### Batas Validasi Penting
+- **Mandiri dari Backend Rust**: Bot hanya memerlukan koneksi HTTPS keluar ke Supabase (tidak memanggil API backend atau tunnel lokal).
+- **Foto tidak diunduh ke disk**: Bot hanya memeriksa keberadaan `imageMessage` dan membaca teks caption.
+- **Bukan verifikasi mutasi bank**: Pencatatan foto & caption bukan integrasi mutasi rekening bank; verifikasi uang masuk tetap diperiksa oleh admin.
+- **Pelunasan Kasbon Bulanan**: Tetap dikonfirmasi oleh admin melalui portal `/ogi` sesuai aturan kasbon yang berjalan.
 
-## Struktur Modul
+---
 
-| File | Peran |
+## 2. Struktur Modul
+
+| Berkas | Tanggung Jawab Teknis |
 | --- | --- |
-| `worker.mjs` | Entry point worker, lifecycle koneksi Baileys, mode CLI (`--check`, `--list-groups`, `--pairing-code`, `--reset-session`). |
-| `config.mjs` | Memuat konfigurasi dari `.env` lokal (dengan fallback otomatis ke `../backend/.env` untuk kredensial Supabase). |
-| `caption.mjs` | Parser caption `/bayar` 4 baris, validasi identitas, dan normalisasi perusahaan `PT BMT`. |
-| `payments.mjs` | Antrean pemrosesan pembayaran, deduplikasi ID pesan, dan retry otomatis setiap 5 detik jika database sementara tidak terjangkau. |
-| `supabase.mjs` | Klien HTTPS native (`fetch`) menuju RPC Supabase `record_payment_and_settle_waiting` (fail-closed, wajib `service_role` key). |
-| `auth.mjs`, `pairing.mjs`, `phone-pairing.mjs` | Manajemen sesi autentikasi Baileys terenkripsi, halaman pairing QR lokal (loopback), dan pairing kode telepon. |
-| `store.mjs` & `process-lock.mjs` | Penyimpanan state/antrean terenkripsi di `.state/` dan kunci proses agar hanya 1 worker yang berjalan. |
+| `worker.mjs` | Entry point worker, resolusi versi WhatsApp Web terbaru (`fetchLatestWaWebVersion` / `fetchLatestBaileysVersion` + pemulihan otomatis `status 405`), koneksi Baileys (`Browsers.ubuntu('Chrome')`), mode pairing kode 8 digit default, CLI flags (`--check`, `--pairing-code`, `--qr`, `--reset-session`, `--confirm-reset`, `--list-groups`). |
+| `config.mjs` | Validasi konfigurasi `.env` lokal (`WA_BOT_MODE=private` / `group`, `WA_BOT_ENABLED`, `WA_BOT_TARGET_PHONE`, `WA_BOT_SESSION_KEY` 64-hex) dengan kompatibilitas variabel lama `WA_GROUP_BOT_*`. |
+| `caption.mjs` | Parser ketat 4 baris `/bayar`, pembersihan spasi, validasi field wajib, dan normalisasi variasi nama perusahaan menjadi `PT BMT`. |
+| `payments.mjs` | Filter JID chat pribadi (`@s.whatsapp.net` & `@lid` Baileys v7) vs grup (`@g.us`), antrean persisten tahan restart, deduplikasi pesan, retry otomatis tiap 5 detik saat DB gagal, dan preservasi antrean grup lama. |
+| `supabase.mjs` | Klien HTTPS `fetch` ke RPC `record_payment_and_settle_waiting` menggunakan `service_role` key (fail-closed jika bukan kunci server). |
+| `auth.mjs`, `phone-pairing.mjs`, `pairing.mjs` | Penyimpanan kredensial & Signal keys Baileys terenkripsi, permintaan kode pairing 8 digit (1 kali per socket), dan halaman QR loopback opsional (`--qr`). |
+| `store.mjs` & `process-lock.mjs` | Enkripsi AES-256-GCM atomic write ke `.state/runtime.enc` dan lock file agar hanya 1 instance worker yang mengakses `.state/`. |
+| `tests/*.test.mjs` | 22 automated unit & integration tests (private chat, `@lid`, deduplikasi, concurrency, crash recovery, phone pairing, legacy group). |
 
-## Persiapan & Instalasi
+---
 
-Prasyarat:
+## 3. Prasyarat & Instalasi
+
 - **Node.js 22+** dan npm.
-- Nomor WhatsApp khusus yang sudah tergabung di grup tujuan.
-- Database Supabase yang sudah menjalankan `schema.sql` atau migrasi `001`–`008` dari `../backend/migrations/`.
-
-Jalankan seluruh perintah langsung dari dalam folder `whatsapp-bot/`:
+- Nomor WhatsApp tujuan (`+62 851-8170-0991`) yang akan ditautkan sebagai *Perangkat Tertaut*.
+- Database Supabase yang sudah menjalankan migrasi SQL `001`–`010` dari `../backend/migrations/` (terutama RPC `record_payment_and_settle_waiting` pada migrasi `010`).
 
 ```powershell
 cd whatsapp-bot
 npm.cmd ci
 ```
 
-## Konfigurasi Environment
+---
 
-Salin `.env.example` menjadi `.env`, lalu isi konfigurasi berikut:
+## 4. Konfigurasi Environment (`.env`)
+
+Salin `.env.example` menjadi `.env`:
 
 ```dotenv
-SUPABASE_URL=https://PROJECT_REF.supabase.co
-SUPABASE_KEY=ISI_SERVICE_ROLE_KEY_SUPABASE
+# Kredensial Supabase (fallback otomatis ke ../backend/.env jika dikosongkan)
+SUPABASE_URL=https://your-project-ref.supabase.co
+SUPABASE_KEY=your_supabase_service_role_key
 
-WA_GROUP_BOT_ENABLED=true
-WA_GROUP_BOT_ALLOWED_GROUPS=120363428750745836@g.us
-WA_GROUP_BOT_SESSION_KEY=ISI_KUNCI_HEX_64_KARAKTER_ANDA
+# Mode Bot WhatsApp Baileys (private = chat pribadi ke +62 851-8170-0991)
+WA_BOT_MODE=private
+WA_BOT_ENABLED=true
+WA_BOT_TARGET_PHONE=6285181700991
+WA_BOT_SESSION_KEY=replace_with_64_hex_characters
+
+# Opsional: paksa versi WA Web tertentu jika suatu saat diperlukan (misal 2.3000.1058158725)
+# WA_BOT_WA_VERSION=
+
+# Opsional: ubah ke qr jika ingin halaman QR alih-alih kode pairing 8 digit
+# WA_BOT_PAIRING_METHOD=code
 ```
 
-- Jika `SUPABASE_URL` / `SUPABASE_KEY` dikosongkan di `whatsapp-bot/.env`, worker otomatis membaca fallback dari `../backend/.env`.
-- Buat `WA_GROUP_BOT_SESSION_KEY` sekali untuk instalasi baru:
-  ```powershell
-  node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
-  ```
-- Pertahankan kunci yang sama agar `.state/` (sesi & antrean) tetap bisa didekripsi setelah restart. Jangan membagikan kunci, QR, atau kode pairing.
+Generate `WA_BOT_SESSION_KEY` (64 karakter hex acak) **satu kali saja** untuk instalasi baru:
 
-## Perintah Operasional (Skrip npm)
+```powershell
+node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
+```
 
-Jalankan dari dalam folder `whatsapp-bot/`:
+> Pertahankan nilai `WA_BOT_SESSION_KEY` yang sama agar file `.state/runtime.enc` tetap dapat didekripsi setelah restart. Jangan pernah membagikan kunci ini atau memasukkannya ke Git.
 
-| Perintah | Kegunaan |
+---
+
+## 5. Perintah Operasional
+
+Jalankan seluruh perintah dari dalam folder `whatsapp-bot/`:
+
+| Perintah | Fungsi |
 | --- | --- |
-| `npm.cmd run check` | Validasi konfigurasi `.env` tanpa menghubungkan WhatsApp atau menulis ke database. |
-| `npm.cmd run code` | Menautkan nomor bot menggunakan **kode 8 karakter** (HP: *Perangkat tertaut → Tautkan dengan nomor telepon saja*), lalu menampilkan daftar ID grup. |
-| `npm.cmd run groups` | Menautkan via **halaman QR lokal (loopback)** dan menampilkan daftar nama & ID grup (`@g.us`) tanpa mencatat pembayaran. |
-| `npm.cmd run start` | Menjalankan worker bot utama secara berkelanjutan untuk memantau grup di `WA_GROUP_BOT_ALLOWED_GROUPS`. |
-| `npm.cmd run pair` | Mereset sesi autentikasi lokal untuk penautan ulang **tanpa menghapus** antrean pembayaran yang tertunda. |
-| `npm.cmd test` | Menjalankan seluruh unit & integration test bot (`tests/*.test.mjs`). |
+| `npm.cmd run check` | Memeriksa validitas `.env` dan enkripsi tanpa menghubungkan WhatsApp atau menulis ke database. |
+| `npm.cmd start` | Menjalankan worker utama. Jika belum tertaut, otomatis menggunakan **Kode Pairing 8 Digit** (tekan `Enter` untuk langsung memakai `WA_BOT_TARGET_PHONE`). |
+| `npm.cmd run code` | Eksplisit menjalankan bot dengan metode **Kode Pairing 8 Digit**. |
+| `npm.cmd run pair` | Mereset sesi lama secara aman (`--reset-session --confirm-reset`) dan menautkan ulang dengan **Kode Pairing 8 Digit** **tanpa menghapus** antrean pembayaran yang tertunda. |
+| `npm.cmd run qr` | Opsi cadangan menautkan menggunakan halaman QR lokal (`127.0.0.1`). |
+| `npm.cmd run groups` | Mode lama untuk melihat daftar grup (`@g.us`) apabila ingin memakai `WA_BOT_MODE=group`. |
+| `npm.cmd test` | Menjalankan seluruh 22 pengujian otomatis (`tests/*.test.mjs`). |
 
-> Hanya jalankan **satu proses worker** untuk satu folder `.state/`. Hentikan proses sebelumnya (`Ctrl+C`) sebelum menjalankan mode lain.
+### Cara Menautkan dengan Kode 8 Digit (Default)
+1. Jalankan `npm.cmd start` (atau `npm.cmd run pair` untuk tautan ulang).
+2. Saat diminta nomor bot (`[Bot] Nomor WhatsApp bot [Enter untuk 6285181700991]:`), tekan **Enter**.
+3. Terminal akan menampilkan kode 8 karakter, misalnya `ABCD-EFGH`.
+4. Di HP WhatsApp nomor `+62 851-8170-0991`: buka **Perangkat tertaut → Tautkan perangkat → Tautkan dengan nomor telepon saja**, lalu masukkan kode tersebut.
 
-## Format Laporan di Grup WhatsApp
+---
 
-Dari akun anggota lain (bukan nomor bot sendiri), kirim **1 foto** dengan caption tepat **4 baris**:
+## 6. Format Pesan Pembayaran yang Didukung
+
+Pelanggan melampirkan **foto bukti transfer** ke chat pribadi `+62 851-8170-0991` dengan **caption tepat 4 baris**:
 
 ```text
 /bayar
-Budi Santoso
+Nama Lengkap
 PT BMT
-Produksi
+Divisi
 ```
 
-- Pencocokan nama, perusahaan, dan divisi **tidak membedakan huruf besar/kecil**; variasi `PT Bright Mobile Telecommunication(s)` / `pt bmt` otomatis diseragamkan menjadi **`PT BMT`**.
-- Pesan dari nomor bot sendiri, chat pribadi, teks terpisah tanpa foto, foto *view-once*, grup lain, atau riwayat lama yang tersinkronkan otomatis diabaikan. Bot tidak membalas chat.
+- Tidak membedakan huruf besar/kecil (`Budi Santoso` = `budi santoso`).
+- Variasi nama perusahaan lama (misalnya `PT Bright Mobile Telecommunication`, `pt bmt`) otomatis diseragamkan ke `PT BMT`; nama perusahaan lain tetap dipertahankan sesuai pesanan.
+- Pesan teks tanpa foto, foto *view-once*, caption kurang/lebih dari 4 baris, pesan grup (pada mode `private`), dan pesan dari nomor bot sendiri (`fromMe`) otomatis diabaikan.
 
-## Keamanan, Konsistensi, & Hosting
+---
 
-- **Antrean tahan gangguan**: Pesan ditulis dulu ke `.state/` terenkripsi sebelum dikirim ke Supabase. Bila koneksi gagal, worker mencoba ulang tiap 5 detik.
-- **Transaksi atomik & anti-duplikasi**: Pencatatan ke `history_payments` dan pemindahan `waiting_payments → orders` berjalan dalam 1 transaksi database. Hanya pesanan yang dibuat **sebelum** waktu penerimaan laporan yang diselesaikan.
-- **Deployment produksi**: Karena worker membutuhkan koneksi WebSocket persisten dan folder `.state/` lokal, jalankan bot di VPS / server host yang menyala terus-menerus—**jangan** dijalankan di serverless function (seperti Vercel Functions). Jika bot sementara mati, website dan konfirmasi manual admin tetap berfungsi normal.
+## 7. Pengujian & Troubleshooting
 
-## Troubleshooting Singkat
+Jalankan suite pengujian:
 
-| Gejala | Tindakan |
+```powershell
+npm.cmd test
+```
+
+| Gejala | Penyebab & Solusi |
 | --- | --- |
-| Laporan tidak masuk | Pastikan `npm.cmd run start` aktif (bukan mode `groups`), pengirim bukan nomor bot sendiri, grup terdaftar di `WA_GROUP_BOT_ALLOWED_GROUPS`, dan foto + 4 baris caption dikirim dalam 1 pesan. |
-| Tidak ada balasan di grup | Normal — bot memang dirancang senyap tanpa membalas pesan. |
-| QR gagal dipindai | Gunakan `npm.cmd run code` untuk menautkan via nomor telepon. |
-| Retry database terus-menerus | Jalankan `npm.cmd run check`, pastikan `SUPABASE_URL`, `service_role` key, dan migrasi SQL `001`–`008` sudah diterapkan. |
-| Sesi logout / *bad session* | Jalankan `npm.cmd run pair` lalu tautkan ulang perangkat. |
-
-## Komponen Terkait
-
-- **Backend API (Rust)**: [../backend/README.md](../backend/README.md)
-- **Arsitektur & Struktur Data Lengkap**: [../backend/docs/ARCHITECTURE.md](../backend/docs/ARCHITECTURE.md)
-- **Frontend (Next.js)**: [../frontend/README.md](../frontend/README.md)
+| `status 405` berulang saat konek | Versi protokol WA Web lama ditolak server. Versi terbaru `worker.mjs` sudah mengambil versi terbaru otomatis via `fetchLatestWaWebVersion()` dan mereset cache saat `405`. Jika masih terjadi karena sesi lama rusak, jalankan `npm.cmd run pair`. |
+| `Bot belum aktif` | Ubah `WA_BOT_ENABLED=true` di `whatsapp-bot/.env`. |
+| Pesan pembayaran tidak tercatat | Pastikan pesan berisi **foto + caption 4 baris** dalam 1 pesan, dikirim dari nomor pelanggan (bukan nomor bot sendiri), ke chat pribadi `+62 851-8170-0991`. |
+| Pembayaran tercatat sebagai `ambiguous` | Terdapat lebih dari 1 `waiting_payments` aktif untuk identitas yang sama; selesaikan manual di portal admin `/ogi`. |
+| Retry database terus-menerus | Pastikan `SUPABASE_URL`, `SUPABASE_KEY` (`service_role`), dan migrasi `010_customer_identity_links.sql` sudah terpasang di Supabase. |
+| Hosting produksi | Jalankan sebagai proses persisten (systemd / PM2 di VPS). Jangan dijalankan di platform serverless karena membutuhkan WebSocket & folder `.state/` lokal. |
