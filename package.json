@@ -5,9 +5,10 @@
   "type": "module",
   "scripts": {
     "start": "node worker.mjs",
+    "code": "node worker.mjs --pairing-code",
+    "pair": "node worker.mjs --pairing-code --reset-session --confirm-reset",
+    "qr": "node worker.mjs --qr",
     "groups": "node worker.mjs --list-groups",
-    "code": "node worker.mjs --list-groups --pairing-code",
-    "pair": "node worker.mjs --list-groups --reset-session",
     "check": "node worker.mjs --check",
     "test": "node --test tests/*.test.mjs"
   },

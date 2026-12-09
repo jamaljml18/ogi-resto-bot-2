@@ -18,7 +18,10 @@ loadEnvFile(join(backendDir, '.env'));
 async function main() {
   const listGroups = process.argv.includes('--list-groups');
   const check = process.argv.includes('--check');
-  const useCode = process.argv.includes('--pairing-code');
+  const forceQr =
+    process.argv.includes('--qr') ||
+    String(process.env.WA_BOT_PAIRING_METHOD || '').trim().toLowerCase() === 'qr';
+  const useCode = !forceQr;
   const config = botConfig(process.env, { listGroups: listGroups || check, backendDir: botDir });
   if (check) {
     console.log('[Bot] Konfigurasi terenkripsi valid.');
@@ -124,15 +127,22 @@ async function main() {
 
     const auth = await authState(store, { initAuthCreds, proto });
     if (useCode && !auth.state.creds.registered) {
-      const prompt = createInterface({ input: process.stdin, output: process.stdout });
-      try {
-        phone = pairingPhone(
-          await prompt.question(`[Bot] Nomor WhatsApp bot (target ${config.targetPhone}): `)
-        );
-      } finally {
-        prompt.close();
+      let rawPhone = config.targetPhone || '';
+      if (process.stdin.isTTY) {
+        const prompt = createInterface({ input: process.stdin, output: process.stdout });
+        try {
+          const hint = config.targetPhone
+            ? ` [Enter untuk ${config.targetPhone}]`
+            : '';
+          const answer = await prompt.question(`[Bot] Nomor WhatsApp bot${hint}: `);
+          if (answer.trim()) rawPhone = answer.trim();
+        } finally {
+          prompt.close();
+        }
       }
-      console.log('[Bot] Di HP, pilih Perangkat tertaut > Tautkan perangkat > Tautkan dengan nomor telepon saja.');
+      phone = pairingPhone(rawPhone);
+      console.log('[Bot] Mode tautan: KODE PAIRING (tanpa QR) untuk nomor +' + phone + '.');
+      console.log('[Bot] Di HP, buka WhatsApp > Perangkat tertaut > Tautkan perangkat > Tautkan dengan nomor telepon saja.');
     }
     if (!useCode) {
       pairing = await pairingPage();
