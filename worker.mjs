@@ -73,11 +73,41 @@ async function main() {
       initAuthCreds,
       proto,
       makeCacheableSignalKeyStore,
-      DisconnectReason
+      DisconnectReason,
+      Browsers,
+      fetchLatestWaWebVersion,
+      fetchLatestBaileysVersion
     } = baileys;
     const { default: pino } = await import('pino');
     const { default: qrCode } = await import('qrcode-terminal');
     const logger = pino({ level: 'silent' });
+
+    let cachedWaVersion = null;
+    async function resolveWaVersion() {
+      const override = String(process.env.WA_BOT_WA_VERSION || '').trim();
+      if (override) {
+        const parts = override.split('.').map(n => Number.parseInt(n, 10));
+        if (parts.length === 3 && parts.every(n => Number.isFinite(n) && n >= 0)) {
+          return parts;
+        }
+      }
+      if (cachedWaVersion) return cachedWaVersion;
+      for (const fetcher of [fetchLatestWaWebVersion, fetchLatestBaileysVersion]) {
+        if (typeof fetcher !== 'function') continue;
+        try {
+          const res = await fetcher();
+          if (Array.isArray(res?.version) && res.version.length === 3) {
+            cachedWaVersion = res.version;
+            console.log('[Bot] Versi WhatsApp Web aktif: ' + cachedWaVersion.join('.'));
+            return cachedWaVersion;
+          }
+        } catch {
+          // Lanjut ke fallback berikutnya jika sumber versi tidak terjangkau.
+        }
+      }
+      console.warn('[Bot] Gagal mengambil versi WhatsApp Web terbaru; memakai versi bawaan Baileys.');
+      return undefined;
+    }
 
     store = await encryptedStore(join(stateDir, 'runtime.enc'), config.key, {
       stringify: value => JSON.stringify(value, BufferJSON.replacer),
@@ -139,7 +169,10 @@ async function main() {
 
     async function connect() {
       if (stopping) return;
+      const waVersion = await resolveWaVersion();
       socket = makeWASocket({
+        ...(waVersion ? { version: waVersion } : {}),
+        browser: Browsers.ubuntu('Chrome'),
         logger,
         auth: {
           creds: auth.state.creds,
@@ -266,9 +299,15 @@ async function main() {
           if (status === DisconnectReason.loggedOut) {
             return void fatal('Sesi WhatsApp telah keluar. Hapus sesi secara aman dan tautkan ulang.');
           }
+          if (status === 405) {
+            cachedWaVersion = null;
+          }
           attempts += 1;
           const delay = Math.min(30000, 1500 * attempts);
           console.log(`[Bot] Koneksi terputus (status ${status || 'unknown'}). Menyambung ulang dalam ${delay}ms...`);
+          if (status === 405 && attempts >= 3) {
+            console.log('[Bot] Tip: jika status 405 tetap berulang setelah pembaruan versi, tautkan ulang sesi atau periksa apakah nomor bot terblokir/sesi lama rusak.');
+          }
           retryTimer = setTimeout(() => { void connect(); }, delay);
         }
       });
