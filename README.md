@@ -155,3 +155,8 @@ npm.cmd test
 | Pembayaran tercatat sebagai `ambiguous` | Terdapat lebih dari 1 `waiting_payments` aktif untuk identitas yang sama; selesaikan manual di portal admin `/ogi`. |
 | Retry database terus-menerus | Pastikan `SUPABASE_URL`, `SUPABASE_KEY` (`service_role`), dan migrasi `010_customer_identity_links.sql` sudah terpasang di Supabase. |
 | Hosting produksi | Jalankan sebagai proses persisten (systemd / PM2 di VPS). Jangan dijalankan di platform serverless karena membutuhkan WebSocket & folder `.state/` lokal. |
+
+
+## Analytics setelah migrasi 013
+
+Terapkan backend/migrations/013_customer_security_and_attribution.sql setelah 012 sebelum menggunakan backend terbaru. Bot tetap memanggil record_payment_and_settle_waiting; trigger orders menangani purchase rekomendasi terverifikasi saat pembayaran selesai. Tidak diperlukan perubahan format /bayar atau nomor tujuan. Foto/caption tetap merupakan laporan, bukan verifikasi mutasi bank.
